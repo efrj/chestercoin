@@ -1,148 +1,258 @@
 <?php
 
+require_once __DIR__ . '/../core/Crypto.php';
+
 class Transaction
 {
-    private Wallet $walletService;
+    public string $id;
+    public string $type; // 'transfer' | 'coinbase'
+    public string $from;
+    public string $to;
+    public float $amount;
+    public float $fee;
+    public int $nonce;
+    public int $timestamp;
+    public ?string $publicKey;
+    public ?string $signature;
 
-    public function __construct(Wallet $walletService)
-    {
-        $this->walletService = $walletService;
+    public function __construct(
+        string $type,
+        string $from,
+        string $to,
+        float $amount,
+        float $fee,
+        int $nonce,
+        int $timestamp,
+        ?string $publicKey = null,
+        ?string $signature = null,
+        ?string $id = null
+    ) {
+        $this->type      = $type;
+        $this->from      = $from;
+        $this->to        = $to;
+        $this->amount    = round($amount, 8);
+        $this->fee       = round($fee, 8);
+        $this->nonce     = $nonce;
+        $this->timestamp = $timestamp;
+        $this->publicKey = $publicKey;
+        $this->signature = $signature;
+        $this->id        = $id ?? $this->calculateId();
     }
 
-    private static function getTransactionsDir(): string
-    {
-        return __DIR__ . '/../../data/transactions/';
+    /**
+     * Create and cryptographically sign a transfer transaction with Ed25519.
+     */
+    public static function createTransfer(
+        string $privateKeyHex,
+        string $toAddress,
+        float $amount,
+        float $fee,
+        int $nonce,
+        ?int $timestamp = null
+    ): self {
+        $keys = Crypto::deriveFromPrivateKey($privateKeyHex);
+        $tx   = new self(
+            'transfer',
+            $keys['address'],
+            trim($toAddress),
+            round($amount, 8),
+            round($fee, 8),
+            $nonce,
+            $timestamp ?? time(),
+            $keys['publicKey'],
+            null
+        );
+
+        $tx->signature = Crypto::sign($tx->getSigningPayload(), $privateKeyHex);
+        $tx->id        = $tx->calculateId();
+
+        return $tx;
     }
 
-    public function getTransactions(string $publicHash): array
-    {
-        $dir = self::getTransactionsDir();
-        if (! is_dir($dir)) {
-            mkdir($dir, 0777, true);
-        }
-        $file = $dir . "$publicHash.json";
-        if (! file_exists($file)) {
-            file_put_contents($file, json_encode([]));
-            return [];
-        }
-        $content = file_get_contents($file);
-        return json_decode($content, true) ?: [];
+    /**
+     * Create a coinbase (mining reward) transaction for a given block height.
+     */
+    public static function createCoinbase(
+        string $minerAddress,
+        float $rewardAmount,
+        int $blockHeight,
+        ?int $timestamp = null
+    ): self {
+        return new self(
+            'coinbase',
+            'COINBASE',
+            trim($minerAddress),
+            round($rewardAmount, 8),
+            0.0,
+            $blockHeight,
+            $timestamp ?? time(),
+            null,
+            null
+        );
     }
 
-    private function saveTransactions(string $publicHash, array $transactions): void
+    /**
+     * Canonical deterministic payload string that is hashed and signed.
+     */
+    public function getSigningPayload(): string
     {
-        $dir = self::getTransactionsDir();
-        if (! is_dir($dir)) {
-            mkdir($dir, 0777, true);
-        }
-        $file = $dir . "$publicHash.json";
-        file_put_contents($file, json_encode($transactions, JSON_PRETTY_PRINT));
+        return implode('|', [
+            $this->type,
+            $this->from,
+            $this->to,
+            (string) Crypto::toAtomic($this->amount),
+            (string) Crypto::toAtomic($this->fee),
+            (string) $this->nonce,
+            (string) $this->timestamp,
+        ]);
     }
 
-    public function transfer(string $fromPublicHash, string $toPublicHash, int $amount): string
+    /**
+     * Compute the deterministic transaction ID (double SHA-256).
+     */
+    public function calculateId(): string
     {
-        if ($fromPublicHash === $toPublicHash) {
-            return "Não é possível transferir para a mesma carteira.";
-        }
-
-        if ($amount <= 0) {
-            return "O valor da transferência deve ser positivo.";
-        }
-
-        $wallets = $this->walletService->loadWallets();
-
-        if (! isset($wallets[$fromPublicHash])) {
-            return "Carteira de origem não encontrada.";
-        }
-        if (! isset($wallets[$toPublicHash])) {
-            return "Carteira de destino não encontrada.";
-        }
-
-        if ($wallets[$fromPublicHash]['balance'] < $amount) {
-            return "Saldo insuficiente na carteira de origem.";
-        }
-
-        $wallets[$fromPublicHash]['balance'] -= $amount;
-        $wallets[$toPublicHash]['balance'] += $amount;
-
-        if (! $this->walletService->saveWallets($wallets)) {
-            return "Erro ao salvar o estado das carteiras.";
-        }
-
-        $transactionData = [
-            'from'   => $fromPublicHash,
-            'to'     => $toPublicHash,
-            'amount' => $amount,
-            'time'   => date('Y-m-d H:i:s'),
-        ];
-
-        $fromTransactions   = $this->getTransactions($fromPublicHash);
-        $fromTransactions[] = $transactionData;
-        $this->saveTransactions($fromPublicHash, $fromTransactions);
-
-        $toTransactions   = $this->getTransactions($toPublicHash);
-        $toTransactions[] = $transactionData;
-        $this->saveTransactions($toPublicHash, $toTransactions);
-
-        return "Transferência realizada com sucesso.";
+        return Crypto::doubleSha256($this->getSigningPayload());
     }
 
-    public function getAllTransactions(): array
+    /**
+     * Verify transaction structure, hash integrity, address checksums, and Ed25519 signature.
+     *
+     * @return array{valid: bool, error: ?string}
+     */
+    public function verify(): array
     {
-        $dir = self::getTransactionsDir();
-        if (! is_dir($dir)) {
-            return [];
+        if (! hash_equals($this->calculateId(), $this->id)) {
+            return ['valid' => false, 'error' => 'ID da transação não corresponde ao hash do conteúdo.'];
         }
 
-        $allTransactions = [];
-        $files           = glob($dir . '*.json');
-        $processedHashes = [];
+        if (Crypto::toAtomic($this->amount) <= 0) {
+            return ['valid' => false, 'error' => 'O valor da transação deve ser maior que zero.'];
+        }
 
-        foreach ($files as $file) {
-            $content      = file_get_contents($file);
-            $transactions = json_decode($content, true);
-            if (is_array($transactions)) {
-                $allTransactions = array_merge($allTransactions, $transactions);
+        if (! Crypto::isValidAddress($this->to)) {
+            return ['valid' => false, 'error' => 'Endereço de destino CHC inválido.'];
+        }
+
+        if ($this->type === 'coinbase') {
+            if ($this->from !== 'COINBASE') {
+                return ['valid' => false, 'error' => 'Transação coinbase deve ter origem COINBASE.'];
             }
+            if (Crypto::toAtomic($this->fee) !== 0) {
+                return ['valid' => false, 'error' => 'Transação coinbase não pode possuir taxa.'];
+            }
+            if ($this->publicKey !== null || $this->signature !== null) {
+                return ['valid' => false, 'error' => 'Transação coinbase não deve conter assinatura de usuário.'];
+            }
+            return ['valid' => true, 'error' => null];
         }
 
-        if (! empty($allTransactions)) {
-            $allTransactions = array_map("unserialize", array_unique(array_map("serialize", $allTransactions)));
+        if ($this->type !== 'transfer') {
+            return ['valid' => false, 'error' => 'Tipo de transação desconhecido.'];
         }
 
-        usort($allTransactions, function ($a, $b) {
-            return strtotime($b['time']) - strtotime($a['time']);
-        });
+        if (! Crypto::isValidAddress($this->from)) {
+            return ['valid' => false, 'error' => 'Endereço de origem CHC inválido.'];
+        }
 
-        return $allTransactions;
+        if ($this->from === $this->to) {
+            return ['valid' => false, 'error' => 'Não é possível transferir para o mesmo endereço.'];
+        }
+
+        if (Crypto::toAtomic($this->fee) < Crypto::toAtomic(CHC_MIN_TX_FEE)) {
+            return ['valid' => false, 'error' => 'Taxa mínima de transação é ' . CHC_MIN_TX_FEE . ' CHC.'];
+        }
+
+        if ($this->nonce < 0) {
+            return ['valid' => false, 'error' => 'Nonce da transação inválido.'];
+        }
+
+        if (! $this->publicKey || ! $this->signature) {
+            return ['valid' => false, 'error' => 'Transação sem chave pública ou assinatura digital.'];
+        }
+
+        if (! Crypto::isValidPublicKey($this->publicKey)) {
+            return ['valid' => false, 'error' => 'Formato da chave pública Ed25519 inválido.'];
+        }
+
+        if (Crypto::addressFromPublicKey($this->publicKey) !== $this->from) {
+            return ['valid' => false, 'error' => 'Chave pública não corresponde ao endereço de origem.'];
+        }
+
+        if (! Crypto::verify($this->getSigningPayload(), $this->signature, $this->publicKey)) {
+            return ['valid' => false, 'error' => 'Assinatura digital Ed25519 inválida.'];
+        }
+
+        return ['valid' => true, 'error' => null];
     }
+
+    public function toArray(): array
+    {
+        return [
+            'id'        => $this->id,
+            'type'      => $this->type,
+            'from'      => $this->from,
+            'to'        => $this->to,
+            'amount'    => $this->amount,
+            'fee'       => $this->fee,
+            'nonce'     => $this->nonce,
+            'timestamp' => $this->timestamp,
+            'publicKey' => $this->publicKey,
+            'signature' => $this->signature,
+        ];
+    }
+
+    public static function fromArray(array $data): self
+    {
+        return new self(
+            (string) ($data['type'] ?? 'transfer'),
+            (string) ($data['from'] ?? ''),
+            (string) ($data['to'] ?? ''),
+            (float) ($data['amount'] ?? 0),
+            (float) ($data['fee'] ?? 0),
+            (int) ($data['nonce'] ?? 0),
+            (int) ($data['timestamp'] ?? 0),
+            isset($data['publicKey']) ? (string) $data['publicKey'] : null,
+            isset($data['signature']) ? (string) $data['signature'] : null,
+            isset($data['id']) ? (string) $data['id'] : null
+        );
+    }
+
+    // ---- Explorer & Analytics Helpers ----
 
     public static function filterTransactions(array $transactions, ?string $hashFilter = null, ?string $dateFilter = null): array
     {
         if ($hashFilter) {
-            $transactions = array_filter($transactions, function ($tx) use ($hashFilter) {
-                return $tx['from'] === $hashFilter || $tx['to'] === $hashFilter;
+            $needle       = strtolower(trim($hashFilter));
+            $transactions = array_filter($transactions, function ($tx) use ($needle) {
+                return str_contains(strtolower((string) ($tx['from'] ?? '')), $needle)
+                    || str_contains(strtolower((string) ($tx['to'] ?? '')), $needle)
+                    || str_contains(strtolower((string) ($tx['id'] ?? '')), $needle);
             });
         }
         if ($dateFilter) {
             $transactions = array_filter($transactions, function ($tx) use ($dateFilter) {
-                return strpos($tx['time'], $dateFilter) === 0;
+                $txDate = date('Y-m-d', (int) ($tx['timestamp'] ?? 0));
+                return $txDate === $dateFilter;
             });
         }
-        return $transactions;
+        return array_values($transactions);
     }
 
     public static function paginateArray(array $array, int $page, int $perPage): array
     {
-        $total  = count($array);
-        $offset = ($page - 1) * $perPage;
-        $data   = array_slice($array, $offset, $perPage);
+        $total      = count($array);
+        $totalPages = max(1, (int) ceil($total / $perPage));
+        $page       = max(1, min($page, $totalPages));
+        $offset     = ($page - 1) * $perPage;
+        $data       = array_slice($array, $offset, $perPage);
+
         return [
             'data'       => $data,
             'total'      => $total,
             'page'       => $page,
             'perPage'    => $perPage,
-            'totalPages' => ceil($total / $perPage),
+            'totalPages' => $totalPages,
         ];
     }
 
@@ -150,40 +260,13 @@ class Transaction
     {
         $dailyFlow = [];
         foreach ($transactions as $tx) {
-            $date = substr($tx['time'], 0, 10);
+            $date = date('Y-m-d', (int) ($tx['timestamp'] ?? 0));
             if (! isset($dailyFlow[$date])) {
-                $dailyFlow[$date] = 0;
+                $dailyFlow[$date] = 0.0;
             }
-            $dailyFlow[$date] += $tx['amount'];
+            $dailyFlow[$date] = round($dailyFlow[$date] + (float) ($tx['amount'] ?? 0), 8);
         }
         ksort($dailyFlow);
         return $dailyFlow;
-    }
-
-    public static function getWalletNetworkFlow(array $transactions): array
-    {
-        $network = [];
-        foreach ($transactions as $tx) {
-            $pair = implode('-', sorted_array([$tx['from'], $tx['to']])); // Helper needed or implement here
-            if (! isset($network[$pair])) {
-                $network[$pair] = ['from' => $tx['from'], 'to' => $tx['to'], 'volume' => 0, 'transactions' => 0];
-            }
-            $network[$pair]['volume'] += $tx['amount'];
-            $network[$pair]['transactions']++;
-        }
-
-        foreach ($transactions as $key => $tx_data) {
-            $pair_wallets = [$tx_data['from'], $tx_data['to']];
-            sort($pair_wallets); // Sorts the array in place
-            $pair = implode('-', $pair_wallets);
-
-            if (! isset($network[$pair])) {
-                $network[$pair] = ['from_node' => $pair_wallets[0], 'to_node' => $pair_wallets[1], 'volume' => 0, 'transactions' => 0];
-            }
-            $network[$pair]['volume'] += $tx_data['amount'];
-            $network[$pair]['transactions']++;
-        }
-
-        return $network;
     }
 }
