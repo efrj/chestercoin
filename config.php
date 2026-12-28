@@ -1,5 +1,26 @@
 <?php
 
+declare(strict_types=1);
+
+const CHC_MIN_PHP_VERSION    = '8.5.0';
+const CHC_MIN_PHP_VERSION_ID = 80500;
+
+if (PHP_VERSION_ID < CHC_MIN_PHP_VERSION_ID) {
+    $msg = sprintf(
+        'Chestercoin (CHC) requer PHP %s ou superior (versão atual: %s). Atualize seu PHP para a versão mais recente.',
+        CHC_MIN_PHP_VERSION,
+        PHP_VERSION
+    );
+    if (PHP_SAPI === 'cli') {
+        fwrite(STDERR, "[ERRO] {$msg}\n");
+    } else {
+        http_response_code(500);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo $msg;
+    }
+    exit(1);
+}
+
 if (! defined('BASE_PATH')) {
     define('BASE_PATH', realpath(__DIR__));
 }
