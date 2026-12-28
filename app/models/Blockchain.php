@@ -1,26 +1,22 @@
 <?php
 
+declare(strict_types=1);
+
 require_once __DIR__ . '/../../config.php';
 require_once __DIR__ . '/../core/Crypto.php';
+require_once __DIR__ . '/../core/Database.php';
 require_once __DIR__ . '/Transaction.php';
 require_once __DIR__ . '/Block.php';
 
 class Blockchain
 {
     private string $dataDir;
-    private string $chainFile;
-    private string $mempoolFile;
+    private Database $db;
 
     public function __construct(?string $dataDir = null)
     {
-        $this->dataDir     = rtrim($dataDir ?? DATA_PATH, '/');
-        $this->chainFile   = $this->dataDir . '/blockchain.json';
-        $this->mempoolFile = $this->dataDir . '/mempool.json';
-
-        if (! is_dir($this->dataDir)) {
-            mkdir($this->dataDir, 0775, true);
-        }
-
+        $this->dataDir = rtrim($dataDir ?? DATA_PATH, '/');
+        $this->db      = new Database($this->dataDir);
         $this->ensureInitialized();
     }
 
@@ -29,50 +25,121 @@ class Blockchain
         return $this->dataDir;
     }
 
+    public function getDatabase(): Database
+    {
+        return $this->db;
+    }
+
     private function ensureInitialized(): void
     {
-        if (! file_exists($this->chainFile)) {
-            $genesis = Block::createGenesis();
-            $this->writeJsonLocked($this->chainFile, [$genesis->toArray()]);
+        $pdo   = $this->db->pdo();
+        $count = (int) $pdo->query('SELECT COUNT(*) FROM blocks')->fetchColumn();
+        if ($count > 0) {
+            return;
         }
-        if (! file_exists($this->mempoolFile)) {
-            $this->writeJsonLocked($this->mempoolFile, []);
+
+        // Auto-migrate legacy blockchain.json if present and valid
+        $legacyChainFile = $this->dataDir . '/blockchain.json';
+        if (file_exists($legacyChainFile)) {
+            $legacyChain = json_decode(file_get_contents($legacyChainFile) ?: '[]', true);
+            if (is_array($legacyChain) && ! empty($legacyChain) && self::validateChain($legacyChain)['valid']) {
+                $this->persistFullChain($legacyChain);
+                $this->migrateLegacyMempool();
+                return;
+            }
+        }
+
+        $genesis = Block::createGenesis()->toArray();
+        $this->persistFullChain([$genesis]);
+    }
+
+    private function migrateLegacyMempool(): void
+    {
+        $legacyMempoolFile = $this->dataDir . '/mempool.json';
+        if (! file_exists($legacyMempoolFile)) {
+            return;
+        }
+        $legacyMempool = json_decode(file_get_contents($legacyMempoolFile) ?: '[]', true);
+        if (! is_array($legacyMempool)) {
+            return;
+        }
+        foreach ($legacyMempool as $txData) {
+            if (is_array($txData)) {
+                $this->addTransaction(Transaction::fromArray($txData));
+            }
         }
     }
 
-    private function readJsonLocked(string $path): array
+    private function rowToTransactionArray(array $row): array
     {
-        if (! file_exists($path)) {
-            return [];
-        }
-        $fp = fopen($path, 'rb');
-        if (! $fp) {
-            return [];
-        }
-        flock($fp, LOCK_SH);
-        $content = stream_get_contents($fp);
-        flock($fp, LOCK_UN);
-        fclose($fp);
-
-        $decoded = json_decode($content ?: '[]', true);
-        return is_array($decoded) ? $decoded : [];
+        return [
+            'id'        => (string) $row['id'],
+            'type'      => (string) $row['type'],
+            'from'      => (string) $row['sender'],
+            'to'        => (string) $row['recipient'],
+            'amount'    => Crypto::fromAtomic((int) $row['amount_atomic']),
+            'fee'       => Crypto::fromAtomic((int) $row['fee_atomic']),
+            'nonce'     => (int) $row['nonce'],
+            'timestamp' => (int) $row['timestamp'],
+            'publicKey' => $row['public_key'] !== null ? (string) $row['public_key'] : null,
+            'signature' => $row['signature'] !== null ? (string) $row['signature'] : null,
+        ];
     }
 
-    private function writeJsonLocked(string $path, array $data): bool
+    private function insertBlockInOpenTx(PDO $pdo, array $block): void
     {
-        $fp = fopen($path, 'c+b');
-        if (! $fp) {
-            return false;
-        }
-        flock($fp, LOCK_EX);
-        ftruncate($fp, 0);
-        rewind($fp);
-        $written = fwrite($fp, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-        fflush($fp);
-        flock($fp, LOCK_UN);
-        fclose($fp);
+        $stmtBlock = $pdo->prepare(
+            'INSERT INTO blocks (idx, timestamp, merkle_root, previous_hash, difficulty, nonce, hash)
+             VALUES (:idx, :timestamp, :merkle_root, :previous_hash, :difficulty, :nonce, :hash)'
+        );
+        $stmtBlock->execute([
+            ':idx'           => (int) $block['index'],
+            ':timestamp'     => (int) $block['timestamp'],
+            ':merkle_root'   => (string) $block['merkleRoot'],
+            ':previous_hash' => (string) $block['previousHash'],
+            ':difficulty'    => (int) $block['difficulty'],
+            ':nonce'         => (int) $block['nonce'],
+            ':hash'          => (string) $block['hash'],
+        ]);
 
-        return $written !== false;
+        $stmtTx = $pdo->prepare(
+            'INSERT INTO transactions (id, block_idx, tx_order, type, sender, recipient, amount_atomic, fee_atomic, nonce, timestamp, public_key, signature)
+             VALUES (:id, :block_idx, :tx_order, :type, :sender, :recipient, :amount_atomic, :fee_atomic, :nonce, :timestamp, :public_key, :signature)'
+        );
+
+        foreach ($block['transactions'] ?? [] as $order => $tx) {
+            $stmtTx->execute([
+                ':id'            => (string) $tx['id'],
+                ':block_idx'     => (int) $block['index'],
+                ':tx_order'      => (int) $order,
+                ':type'          => (string) $tx['type'],
+                ':sender'        => (string) $tx['from'],
+                ':recipient'     => (string) $tx['to'],
+                ':amount_atomic' => Crypto::toAtomic((float) $tx['amount']),
+                ':fee_atomic'    => Crypto::toAtomic((float) ($tx['fee'] ?? 0)),
+                ':nonce'         => (int) $tx['nonce'],
+                ':timestamp'     => (int) $tx['timestamp'],
+                ':public_key'    => $tx['publicKey'] ?? null,
+                ':signature'     => $tx['signature'] ?? null,
+            ]);
+        }
+    }
+
+    private function persistFullChain(array $chain): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $pdo->exec('DELETE FROM transactions');
+            $pdo->exec('DELETE FROM blocks');
+            foreach ($chain as $block) {
+                $this->insertBlockInOpenTx($pdo, $block);
+            }
+            $pdo->exec('COMMIT');
+        } catch (Throwable $e) {
+            $pdo->exec('ROLLBACK');
+            throw $e;
+        }
     }
 
     /**
@@ -80,24 +147,67 @@ class Blockchain
      */
     public function getChain(): array
     {
-        $chain = $this->readJsonLocked($this->chainFile);
-        if (empty($chain)) {
+        $pdo    = $this->db->pdo();
+        $blocks = $pdo->query('SELECT * FROM blocks ORDER BY idx ASC')->fetchAll();
+        if (empty($blocks)) {
             $genesis = Block::createGenesis()->toArray();
-            $this->writeJsonLocked($this->chainFile, [$genesis]);
+            $this->persistFullChain([$genesis]);
             return [$genesis];
         }
+
+        $txRows     = $pdo->query('SELECT * FROM transactions ORDER BY block_idx ASC, tx_order ASC')->fetchAll();
+        $txsByBlock = [];
+        foreach ($txRows as $row) {
+            $txsByBlock[(int) $row['block_idx']][] = $this->rowToTransactionArray($row);
+        }
+
+        $chain = [];
+        foreach ($blocks as $b) {
+            $idx     = (int) $b['idx'];
+            $chain[] = [
+                'index'        => $idx,
+                'timestamp'    => (int) $b['timestamp'],
+                'transactions' => $txsByBlock[$idx] ?? [],
+                'merkleRoot'   => (string) $b['merkle_root'],
+                'previousHash' => (string) $b['previous_hash'],
+                'difficulty'   => (int) $b['difficulty'],
+                'nonce'        => (int) $b['nonce'],
+                'hash'         => (string) $b['hash'],
+            ];
+        }
+
         return $chain;
     }
 
     public function getLatestBlock(): array
     {
-        $chain = $this->getChain();
-        return $chain[count($chain) - 1];
+        $pdo = $this->db->pdo();
+        $b   = $pdo->query('SELECT * FROM blocks ORDER BY idx DESC LIMIT 1')->fetch();
+        if (! $b) {
+            $chain = $this->getChain();
+            return $chain[count($chain) - 1];
+        }
+
+        $stmt = $pdo->prepare('SELECT * FROM transactions WHERE block_idx = :idx ORDER BY tx_order ASC');
+        $stmt->execute([':idx' => (int) $b['idx']]);
+        $txs = array_map([$this, 'rowToTransactionArray'], $stmt->fetchAll());
+
+        return [
+            'index'        => (int) $b['idx'],
+            'timestamp'    => (int) $b['timestamp'],
+            'transactions' => $txs,
+            'merkleRoot'   => (string) $b['merkle_root'],
+            'previousHash' => (string) $b['previous_hash'],
+            'difficulty'   => (int) $b['difficulty'],
+            'nonce'        => (int) $b['nonce'],
+            'hash'         => (string) $b['hash'],
+        ];
     }
 
     public function getHeight(): int
     {
-        return count($this->getChain()) - 1;
+        $maxIdx = $this->db->pdo()->query('SELECT MAX(idx) FROM blocks')->fetchColumn();
+        return $maxIdx === false || $maxIdx === null ? 0 : (int) $maxIdx;
     }
 
     /**
@@ -105,7 +215,8 @@ class Blockchain
      */
     public function getMempool(): array
     {
-        return $this->readJsonLocked($this->mempoolFile);
+        $rows = $this->db->pdo()->query('SELECT * FROM mempool ORDER BY fee_atomic DESC, nonce ASC')->fetchAll();
+        return array_map([$this, 'rowToTransactionArray'], $rows);
     }
 
     /**
@@ -122,9 +233,8 @@ class Blockchain
             return 0.0;
         }
 
-        $initialAtomic = Crypto::toAtomic(CHC_INITIAL_REWARD);
-        $rewardAtomic  = $initialAtomic >> $halvings;
-
+        $initialAtomic   = Crypto::toAtomic(CHC_INITIAL_REWARD);
+        $rewardAtomic    = $initialAtomic >> $halvings;
         $maxSupplyAtomic = Crypto::toAtomic(CHC_MAX_SUPPLY);
         $remainingAtomic = max(0, $maxSupplyAtomic - $alreadyMintedAtomic);
         $finalAtomic     = min($rewardAtomic, $remainingAtomic);
@@ -134,9 +244,9 @@ class Blockchain
 
     public function getCurrentBlockReward(): float
     {
-        $chain       = $this->getChain();
-        $state       = $this->computeState($chain);
-        $nextHeight  = count($chain);
+        $chain      = $this->getChain();
+        $state      = $this->computeState($chain);
+        $nextHeight = count($chain);
         return self::calculateBlockRewardForHeight($nextHeight, $state['circulatingSupplyAtomic']);
     }
 
@@ -158,10 +268,9 @@ class Blockchain
             return CHC_INITIAL_DIFFICULTY;
         }
 
-        $latest = $chain[$count - 1];
+        $latest            = $chain[$count - 1];
         $currentDifficulty = (int) ($latest['difficulty'] ?? CHC_INITIAL_DIFFICULTY);
 
-        // Only adjust on exact interval boundaries (excluding block 0)
         if ($count % CHC_DIFFICULTY_ADJUSTMENT_INTERVAL !== 0) {
             return max(CHC_MIN_DIFFICULTY, min(CHC_MAX_DIFFICULTY, $currentDifficulty));
         }
@@ -217,15 +326,12 @@ class Blockchain
                 $from         = (string) $tx['from'];
 
                 if (($tx['type'] ?? '') === 'coinbase') {
-                    $balancesAtomic[$to] = ($balancesAtomic[$to] ?? 0) + $amountAtomic;
-                    // Subtract fees collected in this block? No, coinbase amount already includes fees;
-                    // newly minted supply is coinbase minus fees of transfer txs in same block.
+                    $balancesAtomic[$to]      = ($balancesAtomic[$to] ?? 0) + $amountAtomic;
                     $circulatingSupplyAtomic += $amountAtomic;
                 } else {
-                    $balancesAtomic[$from] = ($balancesAtomic[$from] ?? 0) - ($amountAtomic + $feeAtomic);
-                    $balancesAtomic[$to]   = ($balancesAtomic[$to] ?? 0) + $amountAtomic;
-                    $nonces[$from]         = ($nonces[$from] ?? 0) + 1;
-                    // Fees are recycled from sender to miner, not newly minted supply
+                    $balancesAtomic[$from]    = ($balancesAtomic[$from] ?? 0) - ($amountAtomic + $feeAtomic);
+                    $balancesAtomic[$to]      = ($balancesAtomic[$to] ?? 0) + $amountAtomic;
+                    $nonces[$from]            = ($nonces[$from] ?? 0) + 1;
                     $circulatingSupplyAtomic -= $feeAtomic;
                 }
             }
@@ -252,9 +358,6 @@ class Blockchain
         return Crypto::fromAtomic($state['balancesAtomic'][$address] ?? 0);
     }
 
-    /**
-     * Balance taking pending mempool transactions into account.
-     */
     public function getPendingBalance(string $address): float
     {
         $state   = $this->computeState();
@@ -274,9 +377,6 @@ class Blockchain
         return Crypto::fromAtomic($balance);
     }
 
-    /**
-     * Available spendable balance (confirmed minus outgoing pending mempool txs).
-     */
     public function getSpendableBalance(string $address): float
     {
         $state   = $this->computeState();
@@ -324,60 +424,62 @@ class Blockchain
         return $balances;
     }
 
-    /**
-     * Return all confirmed transactions across the blockchain (newest first), enriched with blockHeight.
-     */
     public function getAllConfirmedTransactions(): array
     {
-        $chain = $this->getChain();
-        $all   = [];
+        $sql = 'SELECT t.*, b.hash AS block_hash
+                FROM transactions t
+                INNER JOIN blocks b ON b.idx = t.block_idx
+                ORDER BY t.block_idx DESC, t.timestamp DESC, t.tx_order DESC';
+        $rows = $this->db->pdo()->query($sql)->fetchAll();
 
-        foreach ($chain as $block) {
-            foreach ($block['transactions'] ?? [] as $tx) {
-                $tx['blockHeight'] = $block['index'];
-                $tx['blockHash']   = $block['hash'];
-                $tx['status']      = 'confirmed';
-                $all[]             = $tx;
-            }
+        $all = [];
+        foreach ($rows as $row) {
+            $tx                = $this->rowToTransactionArray($row);
+            $tx['blockHeight'] = (int) $row['block_idx'];
+            $tx['blockHash']   = (string) $row['block_hash'];
+            $tx['status']      = 'confirmed';
+            $all[]             = $tx;
         }
-
-        usort($all, static function (array $a, array $b): int {
-            if (($b['blockHeight'] ?? 0) !== ($a['blockHeight'] ?? 0)) {
-                return ($b['blockHeight'] ?? 0) <=> ($a['blockHeight'] ?? 0);
-            }
-            return ($b['timestamp'] ?? 0) <=> ($a['timestamp'] ?? 0);
-        });
 
         return $all;
     }
 
-    /**
-     * Return transactions (confirmed + pending) involving a specific address.
-     */
     public function getAddressTransactions(string $address): array
     {
+        $pdo    = $this->db->pdo();
         $result = [];
 
-        foreach ($this->getMempool() as $tx) {
-            if ($tx['from'] === $address || $tx['to'] === $address) {
-                $tx['blockHeight'] = null;
-                $tx['blockHash']   = null;
-                $tx['status']      = 'pending';
-                $result[]          = $tx;
-            }
+        $mpStmt = $pdo->prepare('SELECT * FROM mempool WHERE sender = :addr OR recipient = :addr ORDER BY timestamp DESC');
+        $mpStmt->execute([':addr' => $address]);
+        foreach ($mpStmt->fetchAll() as $row) {
+            $tx                = $this->rowToTransactionArray($row);
+            $tx['blockHeight'] = null;
+            $tx['blockHash']   = null;
+            $tx['status']      = 'pending';
+            $result[]          = $tx;
         }
 
-        foreach ($this->getAllConfirmedTransactions() as $tx) {
-            if ($tx['from'] === $address || $tx['to'] === $address) {
-                $result[] = $tx;
-            }
+        $txStmt = $pdo->prepare(
+            'SELECT t.*, b.hash AS block_hash
+             FROM transactions t
+             INNER JOIN blocks b ON b.idx = t.block_idx
+             WHERE t.sender = :addr OR t.recipient = :addr
+             ORDER BY t.block_idx DESC, t.timestamp DESC'
+        );
+        $txStmt->execute([':addr' => $address]);
+        foreach ($txStmt->fetchAll() as $row) {
+            $tx                = $this->rowToTransactionArray($row);
+            $tx['blockHeight'] = (int) $row['block_idx'];
+            $tx['blockHash']   = (string) $row['block_hash'];
+            $tx['status']      = 'confirmed';
+            $result[]          = $tx;
         }
 
         return $result;
     }
 
     /**
-     * Validate and add a signed transaction to the Mempool.
+     * Validate and add a signed transaction to the SQLite Mempool.
      *
      * @return array{ok: bool, error: ?string, transaction: ?array}
      */
@@ -406,9 +508,8 @@ class Blockchain
             }
         }
 
-        // Compute sender's expected nonce and remaining spendable balance after pending txs
-        $expectedNonce    = $state['nonces'][$tx->from] ?? 0;
-        $availableAtomic  = $state['balancesAtomic'][$tx->from] ?? 0;
+        $expectedNonce   = $state['nonces'][$tx->from] ?? 0;
+        $availableAtomic = $state['balancesAtomic'][$tx->from] ?? 0;
 
         foreach ($mempool as $pending) {
             if ($pending['from'] === $tx->from) {
@@ -436,15 +537,28 @@ class Blockchain
             ];
         }
 
-        $txArray   = $tx->toArray();
-        $mempool[] = $txArray;
-        $this->writeJsonLocked($this->mempoolFile, $mempool);
+        $stmt = $this->db->pdo()->prepare(
+            'INSERT INTO mempool (id, type, sender, recipient, amount_atomic, fee_atomic, nonce, timestamp, public_key, signature)
+             VALUES (:id, :type, :sender, :recipient, :amount_atomic, :fee_atomic, :nonce, :timestamp, :public_key, :signature)'
+        );
+        $stmt->execute([
+            ':id'            => $tx->id,
+            ':type'          => $tx->type,
+            ':sender'        => $tx->from,
+            ':recipient'     => $tx->to,
+            ':amount_atomic' => Crypto::toAtomic($tx->amount),
+            ':fee_atomic'    => Crypto::toAtomic($tx->fee),
+            ':nonce'         => $tx->nonce,
+            ':timestamp'     => $tx->timestamp,
+            ':public_key'    => $tx->publicKey,
+            ':signature'     => $tx->signature,
+        ]);
 
-        return ['ok' => true, 'error' => null, 'transaction' => $txArray];
+        return ['ok' => true, 'error' => null, 'transaction' => $tx->toArray()];
     }
 
     /**
-     * Mine a new block via Proof-of-Work, including valid mempool transactions and the coinbase reward.
+     * Mine a new block via Proof-of-Work, committing atomically to SQLite.
      *
      * @return array{ok: bool, error: ?string, block: ?array, elapsed: float, reward: float, fees: float}
      */
@@ -469,7 +583,6 @@ class Blockchain
         $nextHeight = count($chain);
         $difficulty = self::calculateNextDifficulty($chain);
 
-        // Sort mempool: group/order by nonce asc per sender, prioritizing higher fees
         usort($mempool, static function (array $a, array $b): int {
             if ($a['from'] === $b['from']) {
                 return ($a['nonce'] ?? 0) <=> ($b['nonce'] ?? 0);
@@ -477,7 +590,6 @@ class Blockchain
             return ($b['fee'] ?? 0) <=> ($a['fee'] ?? 0);
         });
 
-        // Select valid transactions against running state
         $runningBalances = $state['balancesAtomic'];
         $runningNonces   = $state['nonces'];
         $includedTxs     = [];
@@ -511,13 +623,13 @@ class Blockchain
             $runningNonces[$tx->from]    = $expectedNonce + 1;
             $totalFeesAtomic            += $feeAtomic;
 
-            $includedTxs[]         = $tx->toArray();
-            $includedIds[$tx->id]  = true;
+            $includedTxs[]        = $tx->toArray();
+            $includedIds[$tx->id] = true;
         }
 
-        $subsidy       = self::calculateBlockRewardForHeight($nextHeight, $state['circulatingSupplyAtomic']);
-        $totalFees     = Crypto::fromAtomic($totalFeesAtomic);
-        $totalReward   = Crypto::fromAtomic(Crypto::toAtomic($subsidy) + $totalFeesAtomic);
+        $subsidy     = self::calculateBlockRewardForHeight($nextHeight, $state['circulatingSupplyAtomic']);
+        $totalFees   = Crypto::fromAtomic($totalFeesAtomic);
+        $totalReward = Crypto::fromAtomic(Crypto::toAtomic($subsidy) + $totalFeesAtomic);
 
         $blockTxs = [];
         if (Crypto::toAtomic($totalReward) > 0) {
@@ -544,7 +656,23 @@ class Blockchain
             ];
         }
 
-        $this->writeJsonLocked($this->chainFile, $candidateChain);
+        $pdo = $this->db->pdo();
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $this->insertBlockInOpenTx($pdo, $block->toArray());
+            $pdo->exec('COMMIT');
+        } catch (Throwable $e) {
+            $pdo->exec('ROLLBACK');
+            return [
+                'ok'      => false,
+                'error'   => 'Falha ao gravar bloco no SQLite: ' . $e->getMessage(),
+                'block'   => null,
+                'elapsed' => $elapsed,
+                'reward'  => 0.0,
+                'fees'    => 0.0,
+            ];
+        }
+
         $this->pruneMempool($candidateChain);
 
         return [
@@ -558,8 +686,7 @@ class Blockchain
     }
 
     /**
-     * Validate an entire blockchain from Genesis to tip:
-     * hashes, links, Merkle roots, PoW, difficulty, coinbase/supply cap, Ed25519 signatures, nonces, balances.
+     * Validate an entire blockchain from Genesis to tip.
      *
      * @return array{valid: bool, error: ?string, cumulativeWork: int}
      */
@@ -569,7 +696,6 @@ class Blockchain
             return ['valid' => false, 'error' => 'Blockchain vazia.', 'cumulativeWork' => 0];
         }
 
-        // Verify deterministic Genesis block
         $expectedGenesis = Block::createGenesis()->toArray();
         $actualGenesis   = $chain[0];
         if (
@@ -641,7 +767,7 @@ class Blockchain
                         return ['valid' => false, 'error' => "Transação coinbase deve ser a primeira do bloco #{$i}.", 'cumulativeWork' => 0];
                     }
                     $coinbaseCount++;
-                    $coinbaseAtomic += $amountAtomic;
+                    $coinbaseAtomic         += $amountAtomic;
                     $balancesAtomic[$tx->to] = ($balancesAtomic[$tx->to] ?? 0) + $amountAtomic;
                 } else {
                     $expectedNonce = $nonces[$tx->from] ?? 0;
@@ -674,7 +800,7 @@ class Blockchain
             $newlyMinted              = max(0, $coinbaseAtomic - $blockFeesAtomic);
             $circulatingSupplyAtomic += $newlyMinted;
             if ($circulatingSupplyAtomic > $maxSupplyAtomic) {
-                return ['valid' => false, 'error' => "Supply máximo de " . CHC_MAX_SUPPLY . " CHC excedido no bloco #{$i}.", 'cumulativeWork' => 0];
+                return ['valid' => false, 'error' => 'Supply máximo de ' . CHC_MAX_SUPPLY . " CHC excedido no bloco #{$i}.", 'cumulativeWork' => 0];
             }
 
             $cumulativeWork += 1 << ($block->difficulty * 4);
@@ -710,7 +836,16 @@ class Blockchain
             return ['ok' => false, 'status' => 'invalid', 'error' => $validation['error']];
         }
 
-        $this->writeJsonLocked($this->chainFile, $candidateChain);
+        $pdo = $this->db->pdo();
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $this->insertBlockInOpenTx($pdo, $blockData);
+            $pdo->exec('COMMIT');
+        } catch (Throwable $e) {
+            $pdo->exec('ROLLBACK');
+            return ['ok' => false, 'status' => 'error', 'error' => $e->getMessage()];
+        }
+
         $this->pruneMempool($candidateChain);
 
         return ['ok' => true, 'status' => 'accepted', 'error' => null];
@@ -738,38 +873,33 @@ class Blockchain
             return ['replaced' => false, 'error' => null];
         }
 
-        $this->writeJsonLocked($this->chainFile, $candidateChain);
+        $this->persistFullChain($candidateChain);
         $this->pruneMempool($candidateChain);
 
         return ['replaced' => true, 'error' => null];
     }
 
-    /**
-     * Remove confirmed or now-invalid transactions from the mempool after a block/chain update.
-     */
     public function pruneMempool(?array $chain = null): void
     {
         $chain   = $chain ?? $this->getChain();
         $state   = $this->computeState($chain);
         $mempool = $this->getMempool();
+        $pdo     = $this->db->pdo();
 
-        $kept = [];
+        $delStmt = $pdo->prepare('DELETE FROM mempool WHERE id = :id');
         foreach ($mempool as $txData) {
-            if (isset($state['txIds'][$txData['id'] ?? ''])) {
+            $txId = (string) ($txData['id'] ?? '');
+            if (isset($state['txIds'][$txId])) {
+                $delStmt->execute([':id' => $txId]);
                 continue;
             }
             $tx = Transaction::fromArray($txData);
-            if ($tx->type === 'transfer' && $tx->verify()['valid']) {
-                $kept[] = $txData;
+            if ($tx->type !== 'transfer' || ! $tx->verify()['valid']) {
+                $delStmt->execute([':id' => $txId]);
             }
         }
-
-        $this->writeJsonLocked($this->mempoolFile, $kept);
     }
 
-    /**
-     * Summary metrics for Explorer & `/api/info`.
-     */
     public function getNetworkInfo(): array
     {
         $chain      = $this->getChain();
@@ -778,23 +908,25 @@ class Blockchain
         $latest     = $chain[count($chain) - 1];
 
         return [
-            'nodeId'              => CHC_NODE_ID,
-            'height'              => count($chain) - 1,
-            'blocksCount'         => count($chain),
-            'latestHash'          => $latest['hash'],
-            'difficulty'          => self::calculateNextDifficulty($chain),
-            'currentReward'       => self::calculateBlockRewardForHeight(count($chain), $state['circulatingSupplyAtomic']),
-            'circulatingSupply'   => Crypto::fromAtomic($state['circulatingSupplyAtomic']),
-            'maxSupply'           => CHC_MAX_SUPPLY,
-            'halvingInterval'     => CHC_HALVING_INTERVAL,
-            'blocksUntilHalving'  => $this->getBlocksUntilHalving(),
-            'minTxFee'            => CHC_MIN_TX_FEE,
-            'mempoolCount'        => count($this->getMempool()),
-            'totalTransactions'   => $state['totalTransactions'],
-            'activeAddresses'     => count(array_filter($state['balancesAtomic'], static fn (int $b): bool => $b > 0)),
-            'chainValid'          => $validation['valid'],
-            'chainError'          => $validation['error'],
-            'cumulativeWork'      => $validation['cumulativeWork'],
+            'nodeId'             => CHC_NODE_ID,
+            'phpVersion'         => PHP_VERSION,
+            'storageEngine'      => 'SQLite (WAL)',
+            'height'             => count($chain) - 1,
+            'blocksCount'        => count($chain),
+            'latestHash'         => $latest['hash'],
+            'difficulty'         => self::calculateNextDifficulty($chain),
+            'currentReward'      => self::calculateBlockRewardForHeight(count($chain), $state['circulatingSupplyAtomic']),
+            'circulatingSupply'  => Crypto::fromAtomic($state['circulatingSupplyAtomic']),
+            'maxSupply'          => CHC_MAX_SUPPLY,
+            'halvingInterval'    => CHC_HALVING_INTERVAL,
+            'blocksUntilHalving' => $this->getBlocksUntilHalving(),
+            'minTxFee'           => CHC_MIN_TX_FEE,
+            'mempoolCount'       => count($this->getMempool()),
+            'totalTransactions'  => $state['totalTransactions'],
+            'activeAddresses'    => count(array_filter($state['balancesAtomic'], static fn (int $b): bool => $b > 0)),
+            'chainValid'         => $validation['valid'],
+            'chainError'         => $validation['error'],
+            'cumulativeWork'     => $validation['cumulativeWork'],
         ];
     }
 }

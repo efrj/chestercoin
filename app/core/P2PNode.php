@@ -1,17 +1,17 @@
 <?php
 
+declare(strict_types=1);
+
 require_once __DIR__ . '/../models/Blockchain.php';
 require_once __DIR__ . '/../models/Transaction.php';
 
 class P2PNode
 {
     private Blockchain $blockchain;
-    private string $peersFile;
 
     public function __construct(Blockchain $blockchain)
     {
         $this->blockchain = $blockchain;
-        $this->peersFile  = $blockchain->getDataDir() . '/peers.json';
         $this->bootstrapEnvPeers();
     }
 
@@ -34,14 +34,8 @@ class P2PNode
      */
     public function getPeers(): array
     {
-        if (! file_exists($this->peersFile)) {
-            return [];
-        }
-        $decoded = json_decode(file_get_contents($this->peersFile) ?: '[]', true);
-        if (! is_array($decoded)) {
-            return [];
-        }
-        return array_values(array_unique(array_filter($decoded, 'is_string')));
+        $pdo = $this->blockchain->getDatabase()->pdo();
+        return $pdo->query('SELECT url FROM peers ORDER BY added_at ASC')->fetchAll(PDO::FETCH_COLUMN) ?: [];
     }
 
     /**
@@ -54,26 +48,27 @@ class P2PNode
             return ['ok' => false, 'error' => 'URL de peer inválida. Use http://host:porta', 'peers' => $this->getPeers()];
         }
 
-        $peers = $this->getPeers();
-        if (! in_array($peerUrl, $peers, true)) {
-            $peers[] = $peerUrl;
-            file_put_contents($this->peersFile, json_encode($peers, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-        }
+        $pdo  = $this->blockchain->getDatabase()->pdo();
+        $stmt = $pdo->prepare('INSERT OR IGNORE INTO peers (url, added_at) VALUES (:url, :added_at)');
+        $stmt->execute([
+            ':url'      => $peerUrl,
+            ':added_at' => time(),
+        ]);
 
-        return ['ok' => true, 'error' => null, 'peers' => $peers];
+        return ['ok' => true, 'error' => null, 'peers' => $this->getPeers()];
     }
 
     public function removePeer(string $peerUrl): array
     {
         $peerUrl = rtrim(trim($peerUrl), '/');
-        $peers   = array_values(array_filter($this->getPeers(), static fn (string $p): bool => $p !== $peerUrl));
-        file_put_contents($this->peersFile, json_encode($peers, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-        return $peers;
+        $pdo     = $this->blockchain->getDatabase()->pdo();
+        $stmt    = $pdo->prepare('DELETE FROM peers WHERE url = :url');
+        $stmt->execute([':url' => $peerUrl]);
+
+        return $this->getPeers();
     }
 
     /**
-     * Broadcast a newly mined block to all connected peers.
-     *
      * @return array<string, array{ok: bool, httpCode: int, error: ?string}>
      */
     public function broadcastBlock(array $block): array
@@ -86,8 +81,6 @@ class P2PNode
     }
 
     /**
-     * Broadcast a signed transaction to all connected peers.
-     *
      * @return array<string, array{ok: bool, httpCode: int, error: ?string}>
      */
     public function broadcastTransaction(array $transaction): array
@@ -134,7 +127,6 @@ class P2PNode
                 $peerResults[$peer] = 'Já atualizado (altura #' . $this->blockchain->getHeight() . ')';
             }
 
-            // Also sync pending mempool transactions
             $mpResp = $this->httpGetJson($peer . '/api/mempool');
             if ($mpResp['ok'] && is_array($mpResp['data']['mempool'] ?? null)) {
                 foreach ($mpResp['data']['mempool'] as $txData) {
@@ -178,7 +170,6 @@ class P2PNode
         $raw      = curl_exec($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlErr  = curl_error($ch);
-        curl_close($ch);
 
         if ($raw === false || $curlErr !== '') {
             return ['ok' => false, 'httpCode' => $httpCode, 'data' => null, 'error' => $curlErr ?: 'Erro de rede'];
@@ -218,7 +209,6 @@ class P2PNode
         $raw      = curl_exec($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlErr  = curl_error($ch);
-        curl_close($ch);
 
         if ($raw === false || $curlErr !== '') {
             return ['ok' => false, 'httpCode' => $httpCode, 'error' => $curlErr ?: 'Erro de rede'];
