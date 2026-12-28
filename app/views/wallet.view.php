@@ -1,13 +1,15 @@
+<?php $title = "Minha Carteira - Chestercoin (CHC)"; ?>
+
 <div class="container py-4">
-    <?php if ($error): ?>
+    <?php if (! empty($error)): ?>
         <div class="alert alert-danger">
             <i class="fas fa-exclamation-circle me-2"></i>
-            <?= $error ?>
+            <?= htmlspecialchars($error) ?>
         </div>
-    <?php elseif ($success): ?>
+    <?php elseif (! empty($success)): ?>
         <div class="alert alert-success">
             <i class="fas fa-check-circle me-2"></i>
-            <?= $success ?>
+            <?= htmlspecialchars($success) ?>
         </div>
     <?php endif; ?>
 
@@ -18,33 +20,51 @@
                 <div class="card-header bg-gradient text-center py-3" style="background: linear-gradient(135deg, var(--chc-gold), var(--chc-orange));">
                     <h4 class="mb-0 fw-bold text-dark">
                         <i class="fas fa-wallet me-2"></i>
-                        Sua Carteira CHC
+                        Sua Carteira Ed25519
                     </h4>
                 </div>
                 <div class="card-body p-4">
                     <div class="text-center mb-4">
-                        <div class="balance-display p-3 rounded-3 mb-3" style="background: linear-gradient(135deg, var(--chc-turquoise), #20c997);">
-                            <h2 class="text-white mb-0 fw-bold"><?= $balance ?> CHC</h2>
-                            <small class="text-white opacity-75">Saldo Atual</small>
+                        <div class="balance-display p-3 rounded-3 mb-2" style="background: linear-gradient(135deg, var(--chc-turquoise), #20c997);">
+                            <h2 class="text-white mb-0 fw-bold"><?= number_format((float) $balance, 4, ',', '.') ?> CHC</h2>
+                            <small class="text-white opacity-75">Saldo Confirmado na Blockchain</small>
+                        </div>
+                        <div class="d-flex justify-content-around small text-muted mt-2">
+                            <span>Disponível p/ gastar: <strong><?= number_format((float) $spendableBalance, 4, ',', '.') ?> CHC</strong></span>
+                            <span>Nonce: <strong><?= (int) $nonce ?></strong> (próximo: <?= (int) $pendingNonce ?>)</span>
                         </div>
                     </div>
-                    
-                    <div class="mb-4">
-                        <label class="form-label fw-bold text-muted small">CHAVE PÚBLICA (HASH)</label>
+
+                    <div class="mb-3">
+                        <label class="form-label fw-bold text-muted small">ENDEREÇO CHC (COM CHECKSUM)</label>
                         <div class="input-group">
-                            <input type="text" class="form-control bg-light border-0" 
-                                   value="<?= htmlspecialchars($publicHash) ?>" 
+                            <input type="text" class="form-control bg-light border-0 font-monospace"
+                                   value="<?= htmlspecialchars($publicHash) ?>"
                                    readonly id="publicHashInput">
-                            <button class="btn btn-outline-secondary" type="button" onclick="copyToClipboard('publicHashInput')">
+                            <button class="btn btn-outline-secondary" type="button" onclick="copyToClipboard('publicHashInput', this)">
                                 <i class="fas fa-copy"></i>
                             </button>
                         </div>
                     </div>
-                    
-                    <div class="d-grid">
-                        <a href="/wallet?export=1" class="btn btn-chc-turquoise btn-lg">
-                            <i class="fas fa-download me-2"></i>
-                            Exportar Carteira (.json)
+
+                    <div class="mb-4">
+                        <label class="form-label fw-bold text-muted small">CHAVE PÚBLICA Ed25519</label>
+                        <div class="input-group">
+                            <input type="text" class="form-control bg-light border-0 font-monospace small"
+                                   value="<?= htmlspecialchars($publicKey) ?>"
+                                   readonly id="publicKeyInput">
+                            <button class="btn btn-outline-secondary" type="button" onclick="copyToClipboard('publicKeyInput', this)">
+                                <i class="fas fa-copy"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="d-grid gap-2">
+                        <a href="/mine" class="btn btn-chc-gold btn-lg">
+                            <i class="fas fa-hammer me-2"></i>Minerar CHC para esta Carteira
+                        </a>
+                        <a href="/wallet?export=1" class="btn btn-chc-turquoise">
+                            <i class="fas fa-download me-2"></i>Exportar Keystore (.json)
                         </a>
                     </div>
                 </div>
@@ -57,46 +77,59 @@
                 <div class="card-header bg-gradient text-center py-3" style="background: linear-gradient(135deg, var(--chc-orange), #ff6b35);">
                     <h4 class="mb-0 fw-bold text-white">
                         <i class="fas fa-paper-plane me-2"></i>
-                        Enviar CHC
+                        Enviar CHC (Assinatura Ed25519)
                     </h4>
                 </div>
                 <div class="card-body p-4">
                     <form method="post">
-                        <input type="hidden" name="send" value="1">
-                        
-                        <div class="mb-4">
+                        <div class="mb-3">
                             <label for="to_hash" class="form-label fw-bold">
-                                <i class="fas fa-user me-1"></i>
-                                Hash de Destino
+                                <i class="fas fa-user me-1"></i> Endereço CHC de Destino
                             </label>
-                            <input type="text" class="form-control form-control-lg border-2" 
-                                   id="to_hash" name="to_hash" 
-                                   placeholder="Cole o hash da carteira de destino"
+                            <input type="text" class="form-control form-control-lg border-2 font-monospace"
+                                   id="to_hash" name="to_hash"
+                                   placeholder="CHC..."
                                    required>
                         </div>
-                        
-                        <div class="mb-4">
-                            <label for="amount" class="form-label fw-bold">
-                                <i class="fas fa-coins me-1"></i>
-                                Quantia (CHC)
-                            </label>
-                            <div class="input-group input-group-lg">
-                                <input type="number" class="form-control border-2" 
-                                       id="amount" name="amount" 
-                                       min="1" max="<?= $balance ?>"
-                                       placeholder="0"
-                                       required>
-                                <span class="input-group-text bg-light">CHC</span>
+
+                        <div class="row g-3 mb-4">
+                            <div class="col-md-7">
+                                <label for="amount" class="form-label fw-bold">
+                                    <i class="fas fa-coins me-1"></i> Quantia (CHC)
+                                </label>
+                                <div class="input-group input-group-lg">
+                                    <input type="number" step="0.0001" min="0.0001"
+                                           class="form-control border-2"
+                                           id="amount" name="amount"
+                                           placeholder="0.0000"
+                                           required>
+                                    <span class="input-group-text bg-light">CHC</span>
+                                </div>
                             </div>
-                            <div class="form-text">
-                                Saldo disponível: <strong><?= $balance ?> CHC</strong>
+                            <div class="col-md-5">
+                                <label for="fee" class="form-label fw-bold">
+                                    <i class="fas fa-gas-pump me-1"></i> Taxa do Minerador
+                                </label>
+                                <div class="input-group input-group-lg">
+                                    <input type="number" step="0.001" min="<?= CHC_MIN_TX_FEE ?>"
+                                           class="form-control border-2"
+                                           id="fee" name="fee"
+                                           value="<?= CHC_MIN_TX_FEE ?>"
+                                           required>
+                                    <span class="input-group-text bg-light">CHC</span>
+                                </div>
                             </div>
                         </div>
-                        
+
+                        <div class="alert alert-light border small mb-4">
+                            <i class="fas fa-lock text-success me-1"></i>
+                            A transação será assinada digitalmente com sua chave privada Ed25519, incluída na <strong>Mempool</strong>
+                            e confirmada assim que o próximo bloco for minerado.
+                        </div>
+
                         <div class="d-grid">
                             <button type="submit" class="btn btn-chc-orange btn-lg">
-                                <i class="fas fa-send me-2"></i>
-                                Enviar CHC
+                                <i class="fas fa-signature me-2"></i>Assinar &amp; Enviar para Mempool
                             </button>
                         </div>
                     </form>
@@ -110,133 +143,68 @@
         <div class="col-12">
             <div class="card border-0 shadow-sm">
                 <div class="card-header bg-gradient py-3" style="background: linear-gradient(135deg, var(--chc-gold), var(--chc-turquoise));">
-                    <div class="row align-items-center">
-                        <div class="col">
-                            <h4 class="mb-0 fw-bold text-dark">
-                                <i class="fas fa-history me-2"></i>
-                                Histórico de Transações
-                            </h4>
-                        </div>
-                    </div>
+                    <h4 class="mb-0 fw-bold text-dark">
+                        <i class="fas fa-history me-2"></i>
+                        Histórico de Transações (Confirmadas &amp; Mempool)
+                    </h4>
                 </div>
                 <div class="card-body p-4">
-                    <!-- Filter Section -->
-                    <form method="get" class="mb-4">
-                        <div class="row g-3 align-items-end">
-                            <div class="col-md-4">
-                                <label for="date_filter_wallet" class="form-label fw-bold">
-                                    <i class="fas fa-calendar me-1"></i>
-                                    Filtrar por Data
-                                </label>
-                                <input type="date" name="date_filter" id="date_filter_wallet" 
-                                       class="form-control border-2"
-                                       value="<?= $_GET['date_filter'] ?? '' ?>">
-                            </div>
-                            <div class="col-md-4">
-                                <button type="submit" class="btn btn-chc-gold w-100">
-                                    <i class="fas fa-filter me-2"></i>
-                                    Filtrar
-                                </button>
-                            </div>
-                            <div class="col-md-4">
-                                <a href="/wallet" class="btn btn-outline-secondary w-100">
-                                    <i class="fas fa-times me-2"></i>
-                                    Limpar
-                                </a>
-                            </div>
-                        </div>
-                    </form>
-
-                    <!-- Transactions List -->
-                    <div class="transactions-container">
-                        <?php
-                        $dateFilter = $_GET['date_filter'] ?? '';
-                        $filtered = Transaction::filterTransactions($transactions, null, $dateFilter);
-                        $page = $_GET['txpage'] ?? 1;
-                        $per_page = 5;
-                        $paginated = Transaction::paginateArray($filtered, $page, $per_page);
-
-                        if (!empty($paginated['data'])): ?>
-                            <?php foreach ($paginated['data'] as $index => $t): 
-                                $isReceived = $t['to'] === $publicHash;
-                                $isGenesis = $t['from'] === 'genesis';
-                            ?>
-                                <div class="transaction-card mb-3 p-3 rounded-3 border-2 <?= $isReceived ? 'border-success bg-light-success' : 'border-warning bg-light-warning' ?>">
-                                    <div class="row align-items-center">
-                                        <div class="col-auto">
-                                            <div class="transaction-icon p-2 rounded-circle <?= $isReceived ? 'bg-success' : 'bg-warning' ?>">
-                                                <i class="fas <?= $isReceived ? 'fa-arrow-down' : 'fa-arrow-up' ?> text-white"></i>
-                                            </div>
+                    <?php
+                    $dateFilter = $_GET['date_filter'] ?? '';
+                    $filtered   = Transaction::filterTransactions($transactions, null, $dateFilter);
+                    $page       = max(1, (int) ($_GET['txpage'] ?? 1));
+                    $paginated  = Transaction::paginateArray($filtered, $page, 6);
+                    ?>
+                    <?php if (! empty($paginated['data'])): ?>
+                        <?php foreach ($paginated['data'] as $t):
+                            $isReceived = $t['to'] === $publicHash;
+                            $isCoinbase = ($t['type'] ?? '') === 'coinbase';
+                            $isPending  = ($t['status'] ?? '') === 'pending';
+                        ?>
+                            <div class="transaction-card mb-3 p-3 rounded-3 border <?= $isPending ? 'border-info bg-light' : ($isReceived ? 'border-success bg-light-success' : 'border-warning bg-light-warning') ?>">
+                                <div class="row align-items-center">
+                                    <div class="col-md-6">
+                                        <div class="mb-1">
+                                            <strong class="<?= $isReceived ? 'text-success' : 'text-warning' ?>">
+                                                <?= $isCoinbase ? 'MINERAÇÃO (COINBASE)' : ($isReceived ? 'RECEBIDO' : 'ENVIADO') ?>
+                                            </strong>
+                                            <?php if ($isPending): ?>
+                                                <span class="badge bg-info text-dark ms-2">MEMPOOL (PENDENTE)</span>
+                                            <?php else: ?>
+                                                <span class="badge bg-success ms-2">BLOCO #<?= (int) ($t['blockHeight'] ?? 0) ?></span>
+                                            <?php endif; ?>
                                         </div>
-                                        <div class="col">
-                                            <div class="row">
-                                                <div class="col-md-6">
-                                                    <div class="mb-2">
-                                                        <strong class="<?= $isReceived ? 'text-success' : 'text-warning' ?>">
-                                                            <?= $isReceived ? 'RECEBIDO' : 'ENVIADO' ?>
-                                                        </strong>
-                                                        <?php if ($isGenesis): ?>
-                                                            <span class="badge bg-info ms-2">GENESIS</span>
-                                                        <?php endif; ?>
-                                                    </div>
-                                                    <div class="small text-muted">
-                                                        <strong>De:</strong> 
-                                                        <span class="text-break"><?= $isGenesis ? 'Sistema (Genesis)' : htmlspecialchars(substr($t['from'], 0, 20) . '...') ?></span>
-                                                    </div>
-                                                    <div class="small text-muted">
-                                                        <strong>Para:</strong> 
-                                                        <span class="text-break"><?= htmlspecialchars(substr($t['to'], 0, 20) . '...') ?></span>
-                                                    </div>
-                                                </div>
-                                                <div class="col-md-3 text-center">
-                                                    <div class="amount-display">
-                                                        <h5 class="mb-0 fw-bold <?= $isReceived ? 'text-success' : 'text-warning' ?>">
-                                                            <?= $isReceived ? '+' : '-' ?><?= $t['amount'] ?> CHC
-                                                        </h5>
-                                                    </div>
-                                                </div>
-                                                <div class="col-md-3 text-end">
-                                                    <small class="text-muted">
-                                                        <i class="fas fa-clock me-1"></i>
-                                                        <?= date('d/m/Y H:i', strtotime($t['time'])) ?>
-                                                    </small>
-                                                </div>
-                                            </div>
+                                        <div class="small text-muted font-monospace">
+                                            <strong>TX:</strong> <?= htmlspecialchars(substr($t['id'], 0, 22)) ?>...
+                                        </div>
+                                        <div class="small text-muted font-monospace">
+                                            <strong>De:</strong> <?= $isCoinbase ? 'COINBASE' : htmlspecialchars(substr($t['from'], 0, 20)) . '...' ?>
+                                            &rarr;
+                                            <strong>Para:</strong> <?= htmlspecialchars(substr($t['to'], 0, 20)) ?>...
                                         </div>
                                     </div>
+                                    <div class="col-md-3 text-md-center mt-2 mt-md-0">
+                                        <h5 class="mb-0 fw-bold <?= $isReceived ? 'text-success' : 'text-warning' ?>">
+                                            <?= $isReceived ? '+' : '-' ?><?= number_format((float) $t['amount'], 4) ?> CHC
+                                        </h5>
+                                        <?php if (! $isCoinbase): ?>
+                                            <small class="text-muted">Taxa: <?= $t['fee'] ?> CHC</small>
+                                        <?php endif; ?>
+                                    </div>
+                                    <div class="col-md-3 text-md-end mt-2 mt-md-0">
+                                        <small class="text-muted">
+                                            <i class="fas fa-clock me-1"></i>
+                                            <?= date('d/m/Y H:i:s', (int) ($t['timestamp'] ?? 0)) ?>
+                                        </small>
+                                    </div>
                                 </div>
-                            <?php endforeach; ?>
-                        <?php else: ?>
-                            <div class="text-center py-5">
-                                <i class="fas fa-inbox fa-3x text-muted mb-3"></i>
-                                <h5 class="text-muted">Nenhuma transação encontrada</h5>
-                                <p class="text-muted">Suas transações aparecerão aqui quando você enviar ou receber CHC.</p>
                             </div>
-                        <?php endif; ?>
-                    </div>
-                    
-                    <!-- Pagination -->
-                    <?php if (isset($paginated['totalPages']) && $paginated['totalPages'] > 1): ?>
-                        <div class="pagination-container mt-4">
-                            <nav>
-                                <ul class="pagination justify-content-center">
-                                    <li class="page-item <?= $paginated['page'] <= 1 ? 'disabled' : '' ?>">
-                                        <a class="page-link" href="?txpage=<?= $paginated['page'] - 1 ?>&date_filter=<?= urlencode($dateFilter) ?>">
-                                            <i class="fas fa-chevron-left"></i>
-                                        </a>
-                                    </li>
-                                    <?php for ($i = 1; $i <= $paginated['totalPages']; $i++): ?>
-                                        <li class="page-item <?= $i == $paginated['page'] ? 'active' : '' ?>">
-                                            <a class="page-link" href="?txpage=<?= $i ?>&date_filter=<?= urlencode($dateFilter) ?>"><?= $i ?></a>
-                                        </li>
-                                    <?php endfor; ?>
-                                    <li class="page-item <?= $paginated['page'] >= $paginated['totalPages'] ? 'disabled' : '' ?>">
-                                        <a class="page-link" href="?txpage=<?= $paginated['page'] + 1 ?>&date_filter=<?= urlencode($dateFilter) ?>">
-                                            <i class="fas fa-chevron-right"></i>
-                                        </a>
-                                    </li>
-                                </ul>
-                            </nav>
+                        <?php endforeach; ?>
+                    <?php else: ?>
+                        <div class="text-center py-5">
+                            <i class="fas fa-inbox fa-3x text-muted mb-3"></i>
+                            <h5 class="text-muted">Nenhuma transação nesta carteira</h5>
+                            <p class="text-muted">Minere um bloco ou receba CHC de outro endereço para começar.</p>
                         </div>
                     <?php endif; ?>
                 </div>
@@ -246,81 +214,22 @@
 </div>
 
 <style>
-.bg-light-success {
-    background-color: rgba(25, 135, 84, 0.1) !important;
-}
-
-.bg-light-warning {
-    background-color: rgba(255, 193, 7, 0.1) !important;
-}
-
-.transaction-card {
-    transition: transform 0.2s, box-shadow 0.2s;
-}
-
-.transaction-card:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-}
-
-.transaction-icon {
-    width: 40px;
-    height: 40px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-
-.balance-display {
-    transition: transform 0.2s;
-}
-
-.balance-display:hover {
-    transform: scale(1.02);
-}
-
-.form-control:focus {
-    border-color: var(--chc-gold);
-    box-shadow: 0 0 0 0.2rem rgba(255, 215, 0, 0.25);
-}
-
-.card {
-    transition: transform 0.2s;
-}
-
-.card:hover {
-    transform: translateY(-2px);
-}
-
-@media (max-width: 768px) {
-    .amount-display h5 {
-        font-size: 1rem;
-    }
-    
-    .transaction-card .row > div {
-        margin-bottom: 0.5rem;
-    }
-}
+.bg-light-success { background-color: rgba(25, 135, 84, 0.08) !important; }
+.bg-light-warning { background-color: rgba(255, 193, 7, 0.08) !important; }
 </style>
 
 <script>
-function copyToClipboard(elementId) {
+function copyToClipboard(elementId, btn) {
     const element = document.getElementById(elementId);
-    element.select();
-    element.setSelectionRange(0, 99999);
     navigator.clipboard.writeText(element.value);
-    
-    // Show feedback
-    const button = event.target.closest('button');
-    const originalHTML = button.innerHTML;
-    button.innerHTML = '<i class="fas fa-check"></i>';
-    button.classList.add('btn-success');
-    button.classList.remove('btn-outline-secondary');
-    
+    const originalHTML = btn.innerHTML;
+    btn.innerHTML = '<i class="fas fa-check"></i>';
+    btn.classList.add('btn-success');
+    btn.classList.remove('btn-outline-secondary');
     setTimeout(() => {
-        button.innerHTML = originalHTML;
-        button.classList.remove('btn-success');
-        button.classList.add('btn-outline-secondary');
-    }, 2000);
+        btn.innerHTML = originalHTML;
+        btn.classList.remove('btn-success');
+        btn.classList.add('btn-outline-secondary');
+    }, 1800);
 }
 </script>
