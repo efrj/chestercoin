@@ -1,23 +1,14 @@
 <?php
-// Ensure data directory exists for Wallet class operations
-if (! is_dir('data')) {
-    mkdir('data', 0777, true);
-}
 
-require_once 'app/models/Wallet.php';
+require_once __DIR__ . '/config.php';
+require_once MODEL_PATH . '/Wallet.php';
 
-$wallet = new Wallet();
-$keys   = $wallet->registerWallet(); // Create a new wallet
+$keys = Wallet::generateKeyPair();
 
-if (isset($keys['publicHash'])) {
-    echo "CREATED_PUBLIC_HASH=" . $keys['publicHash'] . "\n";
-} else {
-    echo "Error: Could not create a new wallet or retrieve public hash.\n";
-    exit(1);
-}
-
-// Optionally, create a dummy transaction for this new wallet to test transaction listing
-// This part is more complex as it requires the Transaction model and another wallet.
-// For now, just creating the wallet is the priority for testing the /wallet page load.
-// If an empty transaction list is fine, we can skip this.
-// Let's assume an empty transaction list is a valid starting point for this test.
+echo "=== Nova Carteira Chestercoin (Ed25519) ===\n";
+echo "Endereço CHC:  {$keys['address']}\n";
+echo "Chave Pública: {$keys['publicKey']}\n";
+echo "Chave Privada: {$keys['privateKey']}\n\n";
+echo "Guarde sua chave privada com segurança! Novas carteiras iniciam com 0 CHC.\n";
+echo "Para minerar seu primeiro bloco:\n";
+echo "  php bin/miner.php {$keys['address']} 1\n";

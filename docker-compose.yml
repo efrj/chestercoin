@@ -1,8 +1,28 @@
 services:
-  app:
+  node1:
     build: .
+    container_name: chestercoin-node1
     ports:
       - "8080:80"
+    environment:
+      CHC_NODE_ID: "node-1"
+      CHC_DATA_DIR: "/var/www/html/data/node1"
+      CHC_PEERS: "http://node2:80"
+      CHC_INITIAL_DIFFICULTY: "3"
+    volumes:
+      - ./:/var/www/html
+    restart: unless-stopped
+
+  node2:
+    build: .
+    container_name: chestercoin-node2
+    ports:
+      - "8081:80"
+    environment:
+      CHC_NODE_ID: "node-2"
+      CHC_DATA_DIR: "/var/www/html/data/node2"
+      CHC_PEERS: "http://node1:80"
+      CHC_INITIAL_DIFFICULTY: "3"
     volumes:
       - ./:/var/www/html
     restart: unless-stopped

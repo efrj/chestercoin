@@ -1,54 +1,87 @@
-# Chestercoin (CHC) - Simulador de Blockchain em PHP
+# Chestercoin (CHC) — Criptomoeda Layer 1 em PHP
 
-![Chestercoin Logo](public/assets/img/logo.png) 
+![Chestercoin Logo](public/assets/img/logo.png)
 
-O **Chestercoin (CHC)** é uma simulação didática de uma criptomoeda desenvolvida com **PHP 8.1+**, usando apenas arquivos locais (sem banco de dados), ideal para estudo e compreensão básica de como funcionam sistemas blockchain e carteiras digitais. 
-
-Esse projeto é um meme coin. 
+O **Chestercoin (CHC)** evoluiu de uma meme coin simulada para uma **criptomoeda Layer 1 real** desenvolvida em **PHP 8.1+** (usando `libsodium` / Ed25519 nativo, sem dependências externas obrigatórias).
 
 ---
 
-## Sobre o Projeto
+## O que torna o Chestercoin uma criptomoeda de verdade
 
-Este projeto simula os seguintes conceitos de criptomoedas:
-- Geração de **chaves pública e privada** (realizada pela classe `` `Wallet` ``).
-- **Autenticação com chave privada** (gerenciada pela classe `` `Wallet` ``).
-- **Transferência de moedas entre carteiras** (orquestrada pela classe `` `Transaction` ``, utilizando a classe `` `Wallet` `` para manipulação de saldos).
-- **Exportação/importação de carteira (.json)** (funcionalidades da classe `` `Wallet` ``).
-- Histórico de login por usuário (registrado e acessado através de mecanismos internos da aplicação).
-- Gráficos interativos de saldo e fluxo de moedas (gerados a partir de dados processados pelas classes `` `Transaction` `` e `` `Wallet` ``).
-- Interface visual do **Blockchain público** (apresentando transações obtidas através da classe `` `Transaction` ``).
-
-Tudo isso sem usar banco de dados. Os dados são armazenados localmente em arquivos `` `.json` ``, gerenciados pelas respectivas classes de modelo.
+- **Criptografia Assimétrica Real (`Ed25519`)**:
+  - Chaves geradas via `sodium_crypto_sign_seed_keypair` (mesma curva usada por Solana, Cardano e Stellar).
+  - Endereços `CHC...` com checksum SHA-256 (`Crypto::isValidAddress()`).
+  - **Auto-custódia**: o servidor **nunca** grava chaves privadas em disco.
+  - Todas as transferências são assinadas digitalmente com Ed25519 e possuem **nonce** sequencial anti-replay.
+- **Blockchain Imutável & Merkle Trees**:
+  - Bloco Gênese determinístico compartilhado entre todos os nós.
+  - Cabeçalhos encadeados com **double SHA-256** (`previousHash`, `merkleRoot`, `timestamp`, `difficulty`, `nonce`).
+  - **Merkle Root** binária real sobre os IDs das transações de cada bloco.
+  - Saldos e nonces são 100% derivados da replay da blockchain (não existe arquivo editável de saldos).
+- **Mineração Proof-of-Work & Tokenomics Estilo Bitcoin**:
+  - **Oferta máxima limitada**: `21.000.000 CHC`.
+  - **Recompensa inicial**: `50 CHC` por bloco minerado (transação Coinbase).
+  - **Halving**: recompensa cai pela metade a cada `210.000` blocos (configurável via `CHC_HALVING_INTERVAL`).
+  - **Escassez real**: novas carteiras começam com `0 CHC`.
+  - **Ajuste dinâmico de dificuldade** e **taxas de transação** (`>= 0.001 CHC`) pagas ao minerador.
+- **Mempool & Rede P2P com Consenso Nakamoto**:
+  - Transações assinadas entram na Mempool e são propagadas aos peers via HTTP/JSON.
+  - Blocos minerados são validados e propagados automaticamente entre nós.
+  - **Consenso Nakamoto**: sincronização adota sempre a cadeia válida com maior trabalho acumulado (PoW).
 
 ---
 
-## Como Rodar o Projeto
+## Como Rodar
 
-Na raiz do projeto, execute:
+### 1. Nó Local (PHP Built-in Server)
 
 ```bash
-php -S localhost:8000 -t public/ 
+php -S localhost:8000 -t public/
 ```
 
-Acesse no navegador: http://localhost:8000 
+Acesse: http://localhost:8000
 
-Ou use um servidor de sua preferência (Apache, Nginx, etc), onde o diretório root seja a pasta public.
+### 2. Rede Multi-Nó P2P com Docker Compose
 
-## Pastas e Arquivos Importantes 
+Sobe **2 nós reais conectados entre si** (`node1` na porta `8080` e `node2` na porta `8081`):
 
-- `` `data/` `` - Armazena carteiras, transações e histórico de login
-- `` `public/` `` - Ponto de entrada do site (`` `index.php` ``)
-- `` `app/core/` `` - Contém o núcleo da aplicação, como o roteador (`` `Router.php` ``) e a classe base de visualização (`` `View.php` ``).
-- `` `app/models/` `` - Contém as classes que representam os dados da aplicação, como `` `Wallet.php` `` para gerenciar carteiras e `` `Transaction.php` `` para transações.
-- `` `app/views/` `` - Contém os arquivos de template (HTML) para apresentar os dados aos usuários.
-- `` `config.php` `` - Definições de caminhos e constantes 
+```bash
+docker compose up --build
+```
 
-## Observações de Segurança 
-- Este é um projeto educacional , não destinado à produção.
-- As "carteiras" são simuladas com hash SHA256 (não criptografia real). 
-- Os dados são armazenados localmente em formato `` `.json` ``. 
-- O sistema não usa criptografia SSL nem proteção contra CSRF. 
+- Nó 1: http://localhost:8080
+- Nó 2: http://localhost:8081
 
-## Quer contribuir? 
-- Para dúvidas ou melhorias, abra uma issue no repositório ou entre em contato! 
+Minere um bloco no Nó 1 e veja-o propagar automaticamente para o Nó 2!
+
+### 3. Mineração via Terminal (CLI)
+
+```bash
+# Gerar uma carteira Ed25519
+php create_test_wallet.php
+
+# Minerar 3 blocos para seu endereço CHC
+php bin/miner.php CHC... 3
+```
+
+### 4. Rodar Suíte de Testes (Criptografia, PoW, Segurança & Consenso)
+
+```bash
+php test_runner.php
+```
+
+---
+
+## Endpoints da API REST / P2P
+
+| Método | Endpoint | Descrição |
+|--------|----------|-----------|
+| `GET`  | `/api/info` | Altura, supply circulante, recompensa, dificuldade, integridade e peers |
+| `GET`  | `/api/blocks` | Blockchain completa |
+| `POST` | `/api/blocks` | Recebe e valida um novo bloco propagado por um peer |
+| `GET`  | `/api/mempool` | Transações pendentes aguardando mineração |
+| `GET`  | `/api/balance?address=CHC...` | Saldo confirmado, disponível e nonce |
+| `POST` | `/api/transactions` | Submete transação assinada com Ed25519 |
+| `POST` | `/api/mine` | Executa Proof-of-Work e propaga o bloco aos peers |
+| `GET/POST` | `/api/peers` | Lista ou conecta peers P2P |
+| `POST` | `/api/sync` | Executa sincronização por Consenso Nakamoto |
