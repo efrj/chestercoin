@@ -1,8 +1,6 @@
 <?php
 
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
+declare(strict_types=1);
 
 require_once __DIR__ . '/config.php';
 require_once CORE_PATH . '/Router.php';
@@ -18,9 +16,6 @@ $router     = new Router();
 $blockchain = new Blockchain();
 $p2p        = new P2PNode($blockchain);
 $wallet     = new Wallet($blockchain);
-
-$sessionWallet = $_SESSION['wallet'] ?? null;
-$publicHash    = $sessionWallet['address'] ?? null;
 
 $jsonResponse = static function (array $payload, int $status = 200): void {
     http_response_code($status);
@@ -38,10 +33,10 @@ $readJsonBody = static function (): array {
 };
 
 // ============================================================================
-// WEB INTERFACE ROUTES
+// WEB INTERFACE ROUTES (Zero server-side private keys — 100% browser signing!)
 // ============================================================================
 
-$router->add('GET', '/', function () use ($blockchain, $wallet, $p2p, $publicHash) {
+$router->add('GET', '/', function () use ($blockchain, $wallet, $p2p) {
     $networkInfo          = $blockchain->getNetworkInfo();
     $chain                = $blockchain->getChain();
     $latestBlocks         = array_slice(array_reverse($chain), 0, 6);
@@ -57,12 +52,12 @@ $router->add('GET', '/', function () use ($blockchain, $wallet, $p2p, $publicHas
     $perPage              = 8;
     $paged                = Transaction::paginateArray($filteredTransactions, $page, $perPage);
 
-    $topBalances = array_slice($allBalances, 0, 5, true);
-    $dailyFlow   = Transaction::getDailyCoinFlow($allTransactions);
-
+    $topBalances       = array_slice($allBalances, 0, 5, true);
+    $dailyFlow         = Transaction::getDailyCoinFlow($allTransactions);
     $totalTransactions = count($allTransactions);
     $totalCoinsMoved   = array_sum(array_column($allTransactions, 'amount'));
     $totalWallets      = count($allBalances);
+    $publicHash        = null;
 
     View::render('index.view.php', compact(
         'publicHash',
@@ -81,101 +76,18 @@ $router->add('GET', '/', function () use ($blockchain, $wallet, $p2p, $publicHas
     ));
 });
 
-$router->add('GET', '/wallet', function () use ($blockchain, $wallet, $sessionWallet, $publicHash) {
-    if (! $sessionWallet || ! $publicHash) {
-        header('Location: /login');
-        exit;
-    }
-
-    if (isset($_GET['export'])) {
-        $json = $wallet->buildKeystoreJson($sessionWallet['privateKey']);
-        header('Content-Type: application/json');
-        header('Content-Disposition: attachment; filename="chestercoin_' . $publicHash . '.json"');
-        echo $json;
-        exit;
-    }
-
-    $balance          = $wallet->getBalance($publicHash);
-    $pendingBalance   = $wallet->getPendingBalance($publicHash);
-    $spendableBalance = $wallet->getSpendableBalance($publicHash);
-    $nonce            = $wallet->getNonce($publicHash);
-    $pendingNonce     = $wallet->getPendingNonce($publicHash);
-    $publicKey        = $sessionWallet['publicKey'];
-    $transactions     = $blockchain->getAddressTransactions($publicHash);
-    $error            = '';
-    $success          = '';
-
-    View::render('wallet.view.php', compact(
-        'publicHash',
-        'publicKey',
-        'balance',
-        'pendingBalance',
-        'spendableBalance',
-        'nonce',
-        'pendingNonce',
-        'transactions',
-        'error',
-        'success'
-    ));
+$router->add('GET', '/wallet', function () {
+    View::render('wallet.view.php', [
+        'minTxFee' => CHC_MIN_TX_FEE,
+    ]);
 });
 
-$router->add('POST', '/wallet', function () use ($blockchain, $wallet, $p2p, $sessionWallet, $publicHash) {
-    if (! $sessionWallet || ! $publicHash) {
-        header('Location: /login');
-        exit;
-    }
-
-    $toAddress = trim((string) ($_POST['to_hash'] ?? ''));
-    $amount    = (float) ($_POST['amount'] ?? 0);
-    $fee       = isset($_POST['fee']) && $_POST['fee'] !== '' ? (float) $_POST['fee'] : CHC_MIN_TX_FEE;
-
-    $error   = '';
-    $success = '';
-
-    try {
-        $tx     = $wallet->createSignedTransfer($sessionWallet['privateKey'], $toAddress, $amount, $fee);
-        $result = $blockchain->addTransaction($tx);
-
-        if ($result['ok']) {
-            $broadcast = $p2p->broadcastTransaction($result['transaction']);
-            $peerCount = count($broadcast);
-            $success   = 'Transação assinada com Ed25519 e enviada à Mempool! ID: ' . substr($tx->id, 0, 16) . '...'
-                . ($peerCount > 0 ? " (propagada para {$peerCount} peer(s))" : '')
-                . '. Minere um bloco para confirmá-la na blockchain.';
-        } else {
-            $error = $result['error'] ?? 'Erro ao criar transação.';
-        }
-    } catch (Throwable $e) {
-        $error = $e->getMessage();
-    }
-
-    $balance          = $wallet->getBalance($publicHash);
-    $pendingBalance   = $wallet->getPendingBalance($publicHash);
-    $spendableBalance = $wallet->getSpendableBalance($publicHash);
-    $nonce            = $wallet->getNonce($publicHash);
-    $pendingNonce     = $wallet->getPendingNonce($publicHash);
-    $publicKey        = $sessionWallet['publicKey'];
-    $transactions     = $blockchain->getAddressTransactions($publicHash);
-
-    View::render('wallet.view.php', compact(
-        'publicHash',
-        'publicKey',
-        'balance',
-        'pendingBalance',
-        'spendableBalance',
-        'nonce',
-        'pendingNonce',
-        'transactions',
-        'error',
-        'success'
-    ));
-});
-
-$router->add('GET', '/mine', function () use ($blockchain, $p2p, $publicHash) {
+$router->add('GET', '/mine', function () use ($blockchain, $p2p) {
     $networkInfo  = $blockchain->getNetworkInfo();
     $mempool      = $blockchain->getMempool();
     $latestBlocks = array_slice(array_reverse($blockchain->getChain()), 0, 5);
     $peers        = $p2p->getPeers();
+    $publicHash   = null;
     $mineResult   = null;
     $error        = '';
 
@@ -190,8 +102,8 @@ $router->add('GET', '/mine', function () use ($blockchain, $p2p, $publicHash) {
     ));
 });
 
-$router->add('POST', '/mine', function () use ($blockchain, $p2p, $publicHash) {
-    $minerAddress = trim((string) ($_POST['miner_address'] ?? $publicHash ?? ''));
+$router->add('POST', '/mine', function () use ($blockchain, $p2p) {
+    $minerAddress = trim((string) ($_POST['miner_address'] ?? ''));
     $mineResult   = null;
     $error        = '';
 
@@ -208,6 +120,7 @@ $router->add('POST', '/mine', function () use ($blockchain, $p2p, $publicHash) {
     $mempool      = $blockchain->getMempool();
     $latestBlocks = array_slice(array_reverse($blockchain->getChain()), 0, 5);
     $peers        = $p2p->getPeers();
+    $publicHash   = $minerAddress;
 
     View::render('mine.view.php', compact(
         'publicHash',
@@ -220,7 +133,7 @@ $router->add('POST', '/mine', function () use ($blockchain, $p2p, $publicHash) {
     ));
 });
 
-$router->add('GET', '/network', function () use ($blockchain, $p2p, $publicHash) {
+$router->add('GET', '/network', function () use ($blockchain, $p2p) {
     $networkInfo = $blockchain->getNetworkInfo();
     $peers       = $p2p->getPeers();
     $syncResult  = null;
@@ -228,7 +141,6 @@ $router->add('GET', '/network', function () use ($blockchain, $p2p, $publicHash)
     $success     = '';
 
     View::render('network.view.php', compact(
-        'publicHash',
         'networkInfo',
         'peers',
         'syncResult',
@@ -237,7 +149,7 @@ $router->add('GET', '/network', function () use ($blockchain, $p2p, $publicHash)
     ));
 });
 
-$router->add('POST', '/network', function () use ($blockchain, $p2p, $publicHash) {
+$router->add('POST', '/network', function () use ($blockchain, $p2p) {
     $action     = $_POST['action'] ?? '';
     $syncResult = null;
     $error      = '';
@@ -266,7 +178,6 @@ $router->add('POST', '/network', function () use ($blockchain, $p2p, $publicHash
     $peers       = $p2p->getPeers();
 
     View::render('network.view.php', compact(
-        'publicHash',
         'networkInfo',
         'peers',
         'syncResult',
@@ -275,124 +186,37 @@ $router->add('POST', '/network', function () use ($blockchain, $p2p, $publicHash
     ));
 });
 
-$router->add('GET', '/login', function () use ($publicHash) {
-    if ($publicHash) {
-        header('Location: /wallet');
-        exit;
-    }
-
-    if (isset($_GET['new'])) {
-        $generatedKeys = Wallet::generateKeyPair();
-        View::render('login.view.php', [
-            'publicHash'    => null,
-            'generatedKeys' => $generatedKeys,
-            'error'         => '',
-        ]);
-    } else {
-        View::render('login.view.php', [
-            'publicHash'    => null,
-            'generatedKeys' => null,
-            'error'         => '',
-        ]);
-    }
+$router->add('GET', '/erc20', function () {
+    View::render('erc20.view.php');
 });
 
-$router->add('POST', '/login', function () use ($wallet, $publicHash) {
-    if ($publicHash) {
-        header('Location: /wallet');
-        exit;
-    }
-
-    $privateKey = (string) ($_POST['private_key'] ?? '');
-    $keys       = $wallet->authenticate($privateKey);
-
-    if ($keys) {
-        $_SESSION['wallet']      = $keys;
-        $_SESSION['public_hash'] = $keys['address'];
-        header('Location: /wallet');
-        exit;
-    }
-
+$router->add('GET', '/login', function () {
     View::render('login.view.php', [
-        'publicHash'    => null,
-        'generatedKeys' => null,
-        'error'         => 'Chave privada inválida. Informe uma chave Ed25519 válida (64 caracteres hexadecimais).',
+        'mode' => isset($_GET['new']) ? 'generate' : 'login',
     ]);
 });
 
-$router->add('GET', '/new-wallet', function () use ($publicHash) {
-    if ($publicHash) {
-        header('Location: /wallet');
-        exit;
-    }
-
-    View::render('new-wallet.view.php', [
-        'publicHash' => null,
-    ]);
+$router->add('GET', '/new-wallet', function () {
+    View::render('new-wallet.view.php');
 });
 
-$router->add('GET', '/generate-keys', function () use ($publicHash) {
-    if ($publicHash) {
-        header('Location: /wallet');
-        exit;
-    }
-
-    $keys = Wallet::generateKeyPair();
+$router->add('GET', '/generate-keys', function () {
     View::render('login.view.php', [
-        'publicHash'    => null,
-        'generatedKeys' => $keys,
-        'error'         => '',
+        'mode' => 'generate',
     ]);
 });
 
-$router->add('GET', '/import', function () use ($publicHash) {
-    if ($publicHash) {
-        header('Location: /wallet');
-        exit;
-    }
-    View::render('import.view.php', ['publicHash' => null, 'error' => '']);
-});
-
-$router->add('POST', '/import', function () use ($wallet, $publicHash) {
-    if ($publicHash) {
-        header('Location: /wallet');
-        exit;
-    }
-
-    $error = '';
-    if (isset($_FILES['wallet_file']) && $_FILES['wallet_file']['error'] === UPLOAD_ERR_OK) {
-        $content = file_get_contents($_FILES['wallet_file']['tmp_name']);
-        $data    = json_decode($content ?: '', true);
-
-        if (is_array($data)) {
-            $keys = $wallet->validateKeystore($data);
-            if ($keys) {
-                $_SESSION['wallet']      = $keys;
-                $_SESSION['public_hash'] = $keys['address'];
-                header('Location: /wallet');
-                exit;
-            }
-            $error = 'Arquivo de carteira inválido: chave privada Ed25519 não confere com a chave pública/endereço.';
-        } else {
-            $error = 'JSON inválido no arquivo enviado.';
-        }
-    } else {
-        $error = 'Erro ao enviar o arquivo da carteira.';
-    }
-
-    View::render('import.view.php', ['publicHash' => null, 'error' => $error]);
+$router->add('GET', '/import', function () {
+    View::render('import.view.php');
 });
 
 $router->add('GET', '/logout', function () {
-    $_SESSION = [];
-    session_destroy();
     header('Location: /');
     exit;
 });
 
-$router->add('GET', '/about', function () use ($blockchain, $publicHash) {
+$router->add('GET', '/about', function () use ($blockchain) {
     View::render('about.view.php', [
-        'publicHash'  => $publicHash,
         'networkInfo' => $blockchain->getNetworkInfo(),
         'title'       => 'Arquitetura - Chestercoin (CHC)',
     ]);
@@ -463,6 +287,22 @@ $router->add('GET', '/api/balance', function () use ($wallet, $jsonResponse) {
         'spendableBalance' => $wallet->getSpendableBalance($address),
         'nonce'            => $wallet->getNonce($address),
         'pendingNonce'     => $wallet->getPendingNonce($address),
+    ]);
+});
+
+$router->add('GET', '/api/transactions/address', function () use ($blockchain, $jsonResponse) {
+    $address = trim((string) ($_GET['address'] ?? ''));
+    if (! Crypto::isValidAddress($address)) {
+        $jsonResponse(['ok' => false, 'error' => 'Endereço CHC inválido.'], 400);
+        return;
+    }
+
+    $txs = $blockchain->getAddressTransactions($address);
+    $jsonResponse([
+        'ok'           => true,
+        'address'      => $address,
+        'count'        => count($txs),
+        'transactions' => $txs,
     ]);
 });
 
